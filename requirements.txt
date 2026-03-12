@@ -1,7 +1,6 @@
-# Phase 1 — Chatbot
+# Phase 1 — Chatbot with local Ollama
 langchain==0.3.25
-langchain-openai==0.3.16
-openai==1.77.0
+langchain-ollama==0.2.3
 python-dotenv==1.1.0
 streamlit==1.45.1
 

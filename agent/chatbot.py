@@ -2,111 +2,99 @@
 # Phase 1: Conversational chatbot with memory
 # This is the BRAIN of the app — handles all LLM logic
 
-from langchain_openai import ChatOpenAI
-from langchain.memory import ConversationBufferWindowMemory
-from langchain.chains import ConversationChain
-from langchain.prompts import PromptTemplate
-import os
+from langchain_ollama import ChatOllama
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
 
 # ------------------------------------------------------------------
 # SYSTEM PROMPT
-# This defines the chatbot's personality and behaviour.
-# In interviews: "I separated the prompt from the logic so it's easy
-# to swap personalities or do A/B testing without touching code."
 # ------------------------------------------------------------------
-SYSTEM_PROMPT = """You are an intelligent AI assistant with a friendly, 
-concise communication style. You remember the conversation history and 
+SYSTEM_PROMPT = """You are an intelligent AI assistant with a friendly,
+concise communication style. You remember the conversation history and
 refer back to it naturally when relevant.
 
 When answering:
 - Be direct and clear
 - If you don't know something, say so honestly
-- Keep responses focused and avoid unnecessary filler
-
-Current conversation:
-{history}
-Human: {input}
-AI:"""
+- Keep responses focused and avoid unnecessary filler"""
 
 
-def create_chatbot(model: str = "gpt-4o-mini", temperature: float = 0.7, memory_window: int = 10):
+def create_chatbot(model: str = "llama3", temperature: float = 0.7, memory_window: int = 10):
     """
-    Factory function that builds and returns a conversation chain.
+    Factory function that returns a configured LLM + prompt.
 
-    Args:
-        model:          Which OpenAI model to use. gpt-4o-mini is cheap & fast.
-        temperature:    0 = deterministic, 1 = creative. 0.7 is a good balance.
-        memory_window:  How many past exchanges to keep in context (saves tokens).
+    Uses the MODERN LangChain approach (no deprecated chains):
+    - ChatPromptTemplate with MessagesPlaceholder for history
+    - Manual message list as memory (simple, transparent, interview-friendly)
+    - LangChain Expression Language (LCEL) pipeline with | operator
 
-    Returns:
-        A LangChain ConversationChain ready to invoke.
-
-    Interview tip: "I used a factory function so the caller can easily
-    swap models or tune temperature without touching the chain logic."
+    Interview tip: "I use LCEL pipes instead of legacy chains —
+    it's the current LangChain standard and much easier to extend."
     """
 
-    # 1. THE LLM — wrapper around OpenAI's chat endpoint
-    llm = ChatOpenAI(
+    # 1. THE LLM — local Ollama, no API key needed
+    llm = ChatOllama(
         model=model,
         temperature=temperature,
-        openai_api_key=os.getenv("OPENAI_API_KEY"),
-        streaming=True,          # enables token-by-token streaming in the UI
     )
 
-    # 2. MEMORY — stores the last N exchanges (sliding window)
-    # ConversationBufferWindowMemory keeps only the last `k` turns.
-    # This prevents the context window from blowing up on long chats.
-    # Interview tip: Know the 4 memory types:
-    #   BufferMemory         → stores ALL history (gets expensive)
-    #   BufferWindowMemory   → last k turns only (what we use)
-    #   SummaryMemory        → LLM summarises old turns (great for long sessions)
-    #   VectorStoreMemory    → semantic retrieval of past turns (advanced RAG)
-    memory = ConversationBufferWindowMemory(
-        k=memory_window,
-        human_prefix="Human",
-        ai_prefix="AI",
-    )
+    # 2. PROMPT — system message + sliding history + new user input
+    # MessagesPlaceholder injects the full message list at runtime
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SYSTEM_PROMPT),
+        MessagesPlaceholder(variable_name="history"),  # past messages injected here
+        ("human", "{input}"),
+    ])
 
-    # 3. PROMPT TEMPLATE — injects {history} and {input} at runtime
-    prompt = PromptTemplate(
-        input_variables=["history", "input"],
-        template=SYSTEM_PROMPT,
-    )
+    # 3. CHAIN — LCEL pipe: prompt → llm
+    # Interview tip: "The | operator is LangChain Expression Language.
+    # Each component is a Runnable — composable, streamable, and easy to test."
+    chain = prompt | llm
 
-    # 4. CHAIN — glues LLM + memory + prompt together
-    chain = ConversationChain(
-        llm=llm,
-        memory=memory,
-        prompt=prompt,
-        verbose=False,   # set True to see full LangChain debug logs
-    )
-
-    return chain
+    return chain, memory_window
 
 
-def chat(chain: ConversationChain, user_message: str) -> str:
+def chat(chain, history: list, user_message: str, memory_window: int = 10) -> tuple[str, list]:
     """
-    Send a message to the chain and get a response.
-    Memory is updated automatically by LangChain after each call.
+    Send a message, get a response, and return updated history.
+
+    Memory is a plain Python list of LangChain message objects.
+    We manually trim it to `memory_window` turns (sliding window).
+
+    Interview tip: "Explicit memory management is more transparent
+    than LangChain's built-in memory classes — easier to debug,
+    test, and extend to vector-store retrieval later."
     """
-    response = chain.invoke({"input": user_message})
-    return response["response"]
+    # Invoke the chain with current history + new input
+    response = chain.invoke({
+        "history": history,
+        "input": user_message,
+    })
+
+    # Append the new exchange to history
+    history = history + [
+        HumanMessage(content=user_message),
+        AIMessage(content=response.content),
+    ]
+
+    # Trim to sliding window (1 turn = 1 human + 1 AI = 2 messages)
+    max_messages = memory_window * 2
+    if len(history) > max_messages:
+        history = history[-max_messages:]
+
+    return response.content, history
 
 
-def get_history(chain: ConversationChain) -> list[dict]:
-    """
-    Extract conversation history as a clean list of dicts.
-    Useful for displaying chat history in the UI.
-    """
-    messages = chain.memory.chat_memory.messages
-    history = []
-    for msg in messages:
-        role = "user" if msg.__class__.__name__ == "HumanMessage" else "assistant"
-        history.append({"role": role, "content": msg.content})
-    return history
+def get_history_as_dicts(history: list) -> list[dict]:
+    """Convert LangChain message objects to plain dicts for the UI."""
+    result = []
+    for msg in history:
+        role = "user" if isinstance(msg, HumanMessage) else "assistant"
+        result.append({"role": role, "content": msg.content})
+    return result
 
 
-def clear_history(chain: ConversationChain) -> None:
-    """Wipe memory — useful for 'New Chat' button in the UI."""
-    chain.memory.clear()
+def clear_history() -> list:
+    """Return an empty history list — call this for 'New Chat'."""
+    return []
